@@ -482,7 +482,7 @@ async def show_accounts(msg, uid, edit=False):
         bal = account_balance(aid)
         total += bal
         lines.append(f"{KIND_ICON.get(kind, '💳')} {name}: {fmt(bal)}")
-        kb.append([B(f"{'✅' if aid == active else '⚪'} {name}", callback_data=f"as:{aid}"),
+        kb.append([B(f"{'💳' if aid == active else '💵'} {name}", callback_data=f"as:{aid}"),
                    B("✏️", callback_data=f"ae:{aid}")])
     kb.append([B("➕ Счёт", callback_data="an:0"), B("🔁 Перевод", callback_data="xf:0")])
     text = ("Счета:\n" + "\n".join(lines) + f"\n\nОбщий баланс: {fmt(total)}\n"
