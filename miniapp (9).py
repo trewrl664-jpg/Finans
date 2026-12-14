@@ -1,0 +1,434 @@
+"""Мини-приложение Telegram для Finans.py: веб-сервер + API.
+Подключается из Finans.py, использует те же функции и ту же базу."""
+import hmac, hashlib, json, os, time
+from datetime import datetime, timedelta
+from urllib.parse import parse_qsl
+
+from aiohttp import web
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+MON_NOM = ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"]
+MON_GEN = ["янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"]
+THEME_MODES = {"tg", "light", "dark"}
+THEME_COLORS = {"emerald", "blue", "graphite", "turquoise", "pink"}
+
+
+def check_init_data(init_data, token, max_age=86400):
+    """Проверяет подпись Telegram (initData). Возвращает user_id или None."""
+    try:
+        pairs = dict(parse_qsl(init_data, keep_blank_values=True))
+        got_hash = pairs.pop("hash", "")
+        data_check = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
+        secret = hmac.new(b"WebAppData", token.encode(), hashlib.sha256).digest()
+        calc = hmac.new(secret, data_check.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(calc, got_hash):
+            return None
+        if time.time() - int(pairs.get("auth_date", 0)) > max_age:
+            return None
+        return int(json.loads(pairs["user"])["id"])
+    except Exception:
+        return None
+
+
+def make_app(token, deps):
+    q, q_insert = deps["q"], deps["q_insert"]
+    family_of, accounts_of = deps["family_of"], deps["accounts_of"]
+    account_balance, active_account = deps["account_balance"], deps["active_account"]
+    is_personal, VIS = deps["is_personal"], deps["VIS"]
+    EXP, INC = deps["EXP"], deps["INC"]
+    savings_account, family_pct = deps["savings_account"], deps["family_pct"]
+
+
+    def ensure_schema():
+        q("CREATE TABLE IF NOT EXISTS app_bills(id INTEGER PRIMARY KEY, family_id INTEGER, name TEXT, total REAL,"
+          " prepaid REAL DEFAULT 0, ym TEXT, category TEXT, repeat INTEGER DEFAULT 0)", commit=True)
+        q("CREATE TABLE IF NOT EXISTS app_prefs(user_id INTEGER PRIMARY KEY, theme TEXT)", commit=True)
+        q("CREATE TABLE IF NOT EXISTS app_goals(id INTEGER PRIMARY KEY, family_id INTEGER, name TEXT, target REAL,"
+          " saved REAL DEFAULT 0)", commit=True)
+        for alter in ("ALTER TABLE tx ADD COLUMN app_bill_id INTEGER",
+                      "ALTER TABLE families ADD COLUMN auto_save INTEGER DEFAULT 0"):
+            try:
+                q(alter, commit=True)
+            except Exception:
+                pass  # колонка уже есть
+
+    def roll_bills(fid):
+        """Повторяющиеся счета переходят на новый месяц сами (с нулевой оплатой)."""
+        ym = datetime.now().strftime("%Y-%m")
+        last = {}
+        for name, total, cat in q("SELECT name,total,category FROM app_bills WHERE family_id=? AND repeat=1 AND ym<?"
+                                  " ORDER BY ym", (fid, ym)):
+            last[name] = (total, cat)
+        for name, (total, cat) in last.items():
+            if not q("SELECT 1 FROM app_bills WHERE family_id=? AND name=? AND ym=?", (fid, name, ym), one=True):
+                q_insert("INSERT INTO app_bills(family_id,name,total,prepaid,ym,category,repeat) VALUES(?,?,?,?,?,?,1)",
+                         (fid, name, total, 0, ym, cat))
+
+    def bills_payload(fid):
+        ym = datetime.now().strftime("%Y-%m")
+        out = []
+        for bid, name, total, prepaid, cat, rep in q(
+                "SELECT id,name,total,COALESCE(prepaid,0),category,repeat FROM app_bills WHERE family_id=? AND ym=?"
+                " ORDER BY id", (fid, ym)):
+            paid = prepaid + q("SELECT COALESCE(SUM(amount),0) FROM tx WHERE app_bill_id=? AND type='e'", (bid,), one=True)[0]
+            out.append({"id": bid, "name": name, "total": total, "paid": paid, "left": max(total - paid, 0),
+                        "category": cat, "repeat": bool(rep), "prepaid": prepaid})
+        return out
+
+
+    def auto_on(fid):
+        r = q("SELECT COALESCE(auto_save,0) FROM families WHERE id=?", (fid,), one=True)
+        return bool(r and r[0])
+
+    def goals_of(fid):
+        return [{"id": gid, "name": name, "target": target, "saved": saved}
+                for gid, name, target, saved in q(
+                    "SELECT id,name,target,COALESCE(saved,0) FROM app_goals WHERE family_id=? ORDER BY id", (fid,))]
+
+    def allocated(fid):
+        return q("SELECT COALESCE(SUM(saved),0) FROM app_goals WHERE family_id=?", (fid,), one=True)[0]
+
+    def savings_payload(fid):
+        sav = savings_account(fid)
+        names = {a[0]: a[1] for a in accounts_of(fid)}
+        hist = []
+        for tid, fa, ta, amt, ts, txid in q(
+                "SELECT id,from_acc,to_acc,amount,ts,tx_id FROM transfers WHERE family_id=? AND (from_acc=? OR to_acc=?)"
+                " ORDER BY ts DESC LIMIT 30", (fid, sav, sav)):
+            inc = ta == sav
+            hist.append({"id": tid, "in": inc, "amount": amt, "ts": ts, "auto": bool(txid),
+                         "other": names.get(fa if inc else ta, "—")})
+        bal = account_balance(sav)
+        return {"account": sav, "balance": bal, "pct": family_pct(fid),
+                "auto": auto_on(fid), "history": hist,
+                "goals": goals_of(fid), "free": max(0, round(bal - allocated(fid), 2))}
+
+    def num(v, allow_zero=False):
+        try:
+            x = round(float(v), 2)
+        except (TypeError, ValueError):
+            raise web.HTTPBadRequest(text="number")
+        if x < 0 or (x == 0 and not allow_zero) or x >= 1e9:
+            raise web.HTTPBadRequest(text="number")
+        return x
+
+    def auth(request):
+        uid = check_init_data(request.headers.get("X-Init-Data", ""), token)
+        if uid is None:
+            raise web.HTTPUnauthorized(text="bad initData")
+        return uid
+
+    async def index(request):
+        # без кэша: иначе Telegram показывает старую версию страницы после обновления
+        return web.FileResponse(os.path.join(HERE, "index.html"),
+                                headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"})
+
+    async def data(request):
+        uid = auth(request)
+        fid = family_of(uid)
+        ensure_schema()
+        roll_bills(fid)
+        accs = accounts_of(fid)
+        month = datetime.now().replace(day=1, hour=0, minute=0, second=0, microsecond=0).isoformat()
+        sums = {t: q("SELECT COALESCE(SUM(amount),0) FROM tx WHERE family_id=? AND type=? AND ts>=? AND " + VIS,
+                     (fid, t, month, uid), one=True)[0] for t in ("i", "e")}
+        today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+        today_exp = q("SELECT COALESCE(SUM(amount),0) FROM tx WHERE family_id=? AND type='e' AND ts>=? AND " + VIS,
+                      (fid, today, uid), one=True)[0]
+        days = [r[0] for r in q("SELECT DISTINCT substr(ts,1,10) FROM tx WHERE family_id=? AND " + VIS
+                                + " ORDER BY 1 DESC LIMIT 400", (fid, uid))]
+        cats = q("SELECT category, SUM(amount) FROM tx WHERE family_id=? AND type='e' AND ts>=? AND " + VIS
+                 + " GROUP BY category ORDER BY 2 DESC", (fid, month, uid))
+        txs = q("SELECT id,type,amount,category,note,ts,account_id,scope,user_id FROM tx WHERE family_id=? AND "
+                + VIS + " ORDER BY ts DESC LIMIT 50", (fid, uid))
+        return web.json_response({
+            "accounts": [{"id": a[0], "name": a[1], "balance": account_balance(a[0])} for a in accs],
+            "active": active_account(uid, fid),
+            "personal": is_personal(uid),
+            "month": {"income": sums["i"], "expense": sums["e"]},
+            "today": today_exp,
+            "days": days,
+            "cats": [{"name": c, "sum": s} for c, s in cats],
+            "tx": [{"id": t[0], "type": t[1], "amount": t[2], "category": t[3], "note": t[4], "ts": t[5],
+                    "account": t[6], "personal": t[7] == "personal", "mine": t[8] == uid} for t in txs],
+            "bills": bills_payload(fid),
+            "savings": savings_payload(fid),
+            "theme": (q("SELECT theme FROM app_prefs WHERE user_id=?", (uid,), one=True) or ["dark:emerald"])[0],
+            "exp": EXP, "inc": INC,
+        })
+
+    async def add(request):
+        uid = auth(request)
+        body = await request.json()
+        typ = "i" if body.get("type") == "i" else "e"
+        try:
+            amount = round(float(body.get("amount")), 2)
+        except (TypeError, ValueError):
+            raise web.HTTPBadRequest(text="amount")
+        if not (0 < amount < 1e9):
+            raise web.HTTPBadRequest(text="amount")
+        cat = body.get("category")
+        if cat not in (INC if typ == "i" else EXP):
+            cat = "Другое"
+        note = str(body.get("note", ""))[:200]
+        fid = family_of(uid)
+        ids = [a[0] for a in accounts_of(fid)]
+        aid = body.get("account")
+        if aid not in ids:
+            aid = active_account(uid, fid)
+        scope = "personal" if is_personal(uid) else "shared"
+        when = datetime.now()
+        if body.get("date"):  # операция задним числом: "YYYY-MM-DD", в будущее нельзя
+            try:
+                day = datetime.strptime(str(body["date"])[:10], "%Y-%m-%d")
+                if day.date() < when.date():
+                    when = day.replace(hour=12)
+            except ValueError:
+                pass
+        tid = q_insert("INSERT INTO tx(family_id,user_id,type,amount,category,note,ts,account_id,scope)"
+                       " VALUES(?,?,?,?,?,?,?,?,?)",
+                       (fid, uid, typ, amount, cat, note, when.isoformat(), aid, scope))
+        saved = 0
+        ensure_schema()
+        if typ == "i" and auto_on(fid):
+            sav = savings_account(fid)
+            if aid != sav:  # доход пришёл не на накопительный счёт: переводим долю
+                saved = round(amount * family_pct(fid) / 100, 2)
+                if saved > 0:
+                    q_insert("INSERT INTO transfers(family_id,from_acc,to_acc,amount,ts,tx_id) VALUES(?,?,?,?,?,?)",
+                             (fid, aid, sav, saved, when.isoformat(), tid))
+        return web.json_response({"id": tid, "saved": saved})
+
+    async def delete(request):
+        uid = auth(request)
+        body = await request.json()
+        fid = family_of(uid)
+        if q("SELECT 1 FROM tx WHERE id=? AND family_id=? AND user_id=?", (body.get("id"), fid, uid), one=True):
+            q("DELETE FROM transfers WHERE tx_id=?", (body.get("id"),), commit=True)  # автоотложенное возвращается
+        q("DELETE FROM tx WHERE id=? AND family_id=? AND user_id=?", (body.get("id"), fid, uid), commit=True)
+        return web.json_response({"ok": True})
+
+
+    def own_bill(fid, bid):
+        r = q("SELECT id,name,category FROM app_bills WHERE id=? AND family_id=?", (bid, fid), one=True)
+        if not r:
+            raise web.HTTPNotFound(text="bill")
+        return r
+
+    async def bill_add(request):
+        uid = auth(request)
+        body = await request.json()
+        fid = family_of(uid)
+        ensure_schema()
+        name = str(body.get("name", "")).strip()[:40]
+        if not name:
+            raise web.HTTPBadRequest(text="name")
+        total = num(body.get("total"))
+        prepaid = num(body.get("prepaid") or 0, allow_zero=True)
+        cat = body.get("category") if body.get("category") in EXP else "Другое"
+        q_insert("INSERT INTO app_bills(family_id,name,total,prepaid,ym,category,repeat) VALUES(?,?,?,?,?,?,?)",
+                 (fid, name, total, prepaid, datetime.now().strftime("%Y-%m"), cat, 1 if body.get("repeat") else 0))
+        return web.json_response({"ok": True})
+
+    async def bill_edit(request):
+        uid = auth(request)
+        body = await request.json()
+        fid = family_of(uid)
+        bid, name, _ = own_bill(fid, body.get("id"))
+        new_name = str(body.get("name", name)).strip()[:40] or name
+        total = num(body.get("total"))
+        cat = body.get("category") if body.get("category") in EXP else "Другое"
+        q("UPDATE app_bills SET name=?, total=?, category=?, repeat=? WHERE id=?",
+          (new_name, total, cat, 1 if body.get("repeat") else 0, bid), commit=True)
+        return web.json_response({"ok": True})
+
+    async def bill_pay(request):
+        uid = auth(request)
+        body = await request.json()
+        fid = family_of(uid)
+        bid, name, cat = own_bill(fid, body.get("id"))
+        amount = num(body.get("amount"))
+        ids = [a[0] for a in accounts_of(fid)]
+        aid = body.get("account")
+        if aid not in ids:
+            aid = active_account(uid, fid)
+        # платёж по счёту — общий расход семьи (виден всем), он же попадает в баланс и отчёты
+        tid = q_insert("INSERT INTO tx(family_id,user_id,type,amount,category,note,ts,account_id,scope,app_bill_id)"
+                       " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                       (fid, uid, "e", amount, cat or "Другое", name, datetime.now().isoformat(), aid, "shared", bid))
+        return web.json_response({"id": tid})
+
+    async def bill_delete(request):
+        uid = auth(request)
+        body = await request.json()
+        fid = family_of(uid)
+        bid, name, _ = own_bill(fid, body.get("id"))
+        # остановить повторение и убрать счёт; уже внесённые расходы остаются в истории
+        q("UPDATE app_bills SET repeat=0 WHERE family_id=? AND name=?", (fid, name), commit=True)
+        q("UPDATE tx SET app_bill_id=NULL WHERE app_bill_id=?", (bid,), commit=True)
+        q("DELETE FROM app_bills WHERE id=?", (bid,), commit=True)
+        return web.json_response({"ok": True})
+
+    async def save_move(request):
+        """Пополнить накопления (in) или снять с них (out)."""
+        uid = auth(request)
+        body = await request.json()
+        fid = family_of(uid)
+        sav = savings_account(fid)
+        amount = num(body.get("amount"))
+        ids = [a[0] for a in accounts_of(fid) if a[0] != sav]
+        acc = body.get("account")
+        if acc not in ids:
+            raise web.HTTPBadRequest(text="account")
+        if body.get("dir") == "out":
+            if amount > account_balance(sav) + 0.001:
+                raise web.HTTPBadRequest(text="not enough")
+            ensure_schema()
+            if amount > account_balance(sav) - allocated(fid) + 0.001:
+                raise web.HTTPBadRequest(text="reserved")  # часть денег закреплена за целями
+            fa, ta = sav, acc
+        else:
+            fa, ta = acc, sav
+        q_insert("INSERT INTO transfers(family_id,from_acc,to_acc,amount,ts) VALUES(?,?,?,?,?)",
+                 (fid, fa, ta, amount, datetime.now().isoformat()))
+        return web.json_response({"ok": True})
+
+    async def save_auto(request):
+        uid = auth(request)
+        body = await request.json()
+        fid = family_of(uid)
+        ensure_schema()
+        if "pct" in body:
+            try:
+                pct = int(body["pct"])
+            except (TypeError, ValueError):
+                raise web.HTTPBadRequest(text="pct")
+            if not 1 <= pct <= 90:
+                raise web.HTTPBadRequest(text="pct")
+            q("UPDATE families SET save_pct=? WHERE id=?", (pct, fid), commit=True)
+        if "auto" in body:
+            q("UPDATE families SET auto_save=? WHERE id=?", (1 if body["auto"] else 0, fid), commit=True)
+        return web.json_response({"ok": True})
+
+    async def save_delete(request):
+        uid = auth(request)
+        body = await request.json()
+        fid = family_of(uid)
+        sav = savings_account(fid)
+        q("DELETE FROM transfers WHERE id=? AND family_id=? AND (from_acc=? OR to_acc=?)",
+          (body.get("id"), fid, sav, sav), commit=True)
+        return web.json_response({"ok": True})
+
+    async def goal_add(request):
+        uid = auth(request)
+        body = await request.json()
+        fid = family_of(uid)
+        ensure_schema()
+        name = str(body.get("name", "")).strip()[:40]
+        if not name:
+            raise web.HTTPBadRequest(text="name")
+        target = num(body.get("target"))
+        q_insert("INSERT INTO app_goals(family_id,name,target,saved) VALUES(?,?,?,0)", (fid, name, target))
+        return web.json_response({"ok": True})
+
+    async def goal_move(request):
+        """Внести в цель из нераспределённых накоплений (in) или вернуть обратно (out)."""
+        uid = auth(request)
+        body = await request.json()
+        fid = family_of(uid)
+        ensure_schema()
+        g = q("SELECT id,COALESCE(saved,0) FROM app_goals WHERE id=? AND family_id=?", (body.get("id"), fid), one=True)
+        if not g:
+            raise web.HTTPNotFound(text="goal")
+        amount = num(body.get("amount"))
+        if body.get("dir") == "out":
+            if amount > g[1] + 0.001:
+                raise web.HTTPBadRequest(text="not enough")
+            new = g[1] - amount
+        else:
+            if amount > account_balance(savings_account(fid)) - allocated(fid) + 0.001:
+                raise web.HTTPBadRequest(text="no free")
+            new = g[1] + amount
+        q("UPDATE app_goals SET saved=? WHERE id=?", (round(new, 2), g[0]), commit=True)
+        return web.json_response({"ok": True})
+
+    async def goal_delete(request):
+        uid = auth(request)
+        body = await request.json()
+        fid = family_of(uid)
+        ensure_schema()
+        q("DELETE FROM app_goals WHERE id=? AND family_id=?", (body.get("id"), fid), commit=True)
+        return web.json_response({"ok": True})
+
+    async def set_theme(request):
+        uid = auth(request)
+        body = await request.json()
+        theme = str(body.get("theme", ""))
+        mode, _, color = theme.partition(":")
+        if mode not in THEME_MODES or color not in THEME_COLORS:
+            raise web.HTTPBadRequest(text="theme")
+        ensure_schema()
+        q("INSERT INTO app_prefs(user_id,theme) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET theme=excluded.theme",
+          (uid, theme), commit=True)
+        return web.json_response({"ok": True})
+
+    async def cats(request):
+        """Расходы по категориям за выбранную неделю или месяц (off: 0 — текущий, -1 — прошлый и т.д.)."""
+        uid = auth(request)
+        body = await request.json()
+        fid = family_of(uid)
+        mode = "week" if body.get("mode") == "week" else "month"
+        try:
+            off = int(body.get("off", 0))
+        except (TypeError, ValueError):
+            off = 0
+        off = max(-240, min(0, off))  # в будущее листать нельзя
+        now = datetime.now()
+        if mode == "week":
+            start = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+            start += timedelta(weeks=off)
+            end = start + timedelta(days=7)
+            last = end - timedelta(days=1)
+            if start.month == last.month:
+                label = f"{start.day}–{last.day} {MON_GEN[last.month - 1]}"
+            else:
+                label = f"{start.day} {MON_GEN[start.month - 1]} – {last.day} {MON_GEN[last.month - 1]}"
+            if last.year != now.year:
+                label += f" {last.year}"
+        else:
+            y, m0 = divmod(now.year * 12 + now.month - 1 + off, 12)
+            y2, m2 = divmod(now.year * 12 + now.month + off, 12)
+            start, end = datetime(y, m0 + 1, 1), datetime(y2, m2 + 1, 1)
+            label = f"{MON_NOM[m0]} {y}"
+        rows = q("SELECT category, SUM(amount) FROM tx WHERE family_id=? AND type='e' AND ts>=? AND ts<? AND " + VIS
+                 + " GROUP BY category ORDER BY 2 DESC", (fid, start.isoformat(), end.isoformat(), uid))
+        return web.json_response({"mode": mode, "off": off, "label": label,
+                                  "total": sum(r[1] for r in rows),
+                                  "cats": [{"name": c, "sum": v} for c, v in rows]})
+
+    app = web.Application()
+    app.router.add_get("/", index)
+    app.router.add_get("/health", lambda r: web.Response(text="ok"))
+    app.router.add_post("/api/data", data)
+    app.router.add_post("/api/add", add)
+    app.router.add_post("/api/delete", delete)
+    app.router.add_post("/api/cats", cats)
+    app.router.add_post("/api/theme", set_theme)
+    app.router.add_post("/api/save/move", save_move)
+    app.router.add_post("/api/save/auto", save_auto)
+    app.router.add_post("/api/save/delete", save_delete)
+    app.router.add_post("/api/goal/add", goal_add)
+    app.router.add_post("/api/goal/move", goal_move)
+    app.router.add_post("/api/goal/delete", goal_delete)
+    app.router.add_post("/api/bill/add", bill_add)
+    app.router.add_post("/api/bill/edit", bill_edit)
+    app.router.add_post("/api/bill/pay", bill_pay)
+    app.router.add_post("/api/bill/delete", bill_delete)
+    return app
+
+
+async def start_server(token, deps, port):
+    runner = web.AppRunner(make_app(token, deps))
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", port).start()
+    return runner
